@@ -186,6 +186,7 @@ class HttpClient:
         data: Any = None,
         json_body: Any = None,
         idempotent: bool | None = None,
+        timeout: float | None = None,
     ) -> httpx.Response:
         method = method.upper()
         if idempotent is None:
@@ -197,14 +198,15 @@ class HttpClient:
         last_network_error: Exception | None = None
         for attempt in range(_MAX_ATTEMPTS):
             try:
-                response = self._client.request(
-                    method,
-                    url,
-                    headers=request_headers,
-                    params=params,
-                    data=data,
-                    json=json_body,
-                )
+                request_kwargs: dict[str, Any] = {
+                    "headers": request_headers,
+                    "params": params,
+                    "data": data,
+                    "json": json_body,
+                }
+                if timeout is not None:
+                    request_kwargs["timeout"] = httpx.Timeout(timeout)
+                response = self._client.request(method, url, **request_kwargs)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_network_error = exc
                 if idempotent and attempt < _MAX_ATTEMPTS - 1:

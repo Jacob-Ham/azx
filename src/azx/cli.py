@@ -42,6 +42,7 @@ from .commands.azure import (
     handle_uaa_unassign as azure_uaa_unassign,
 )
 from .commands.cba import DEFAULT_REDIRECT_URI, handle_auth_cba
+from .commands.collect import handle_collect
 from .commands.groups import (
     handle_add_member,
     handle_create as group_create,
@@ -619,6 +620,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Overwrite an existing token.",
     )
     auth_seamless.set_defaults(func=handle_auth_seamless)
+
+    collect = _command(
+        subparsers,
+        "collect",
+        "Collect Microsoft Graph into a ROADrecon-compatible SQLite database.",
+    )
+    collect.add_argument(
+        "-d",
+        "--db",
+        metavar="PATH",
+        help="SQLite database path (default: ./entra-graph.db).",
+    )
+    collect.add_argument(
+        "--autotoken",
+        action="store_true",
+        help=(
+            "Redeem the stored refresh token for a fresh Microsoft Graph "
+            "access token and persist token rotation."
+        ),
+    )
+    collect.add_argument(
+        "--evade",
+        action="store_true",
+        help=("Batch relationship requests and use the ADO.NET user agent."),
+    )
+    collect.set_defaults(func=handle_collect)
 
     whoami = _command(subparsers, "whoami", "Show the active token identity.")
     whoami.set_defaults(func=handle_whoami)
