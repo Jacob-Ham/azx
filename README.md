@@ -87,6 +87,32 @@ azx token refresh [NAME]
 ```
 
 
+## Collect Microsoft Graph data
+
+Collect the directory into a ROADrecon-compatible SQLite database in the
+current directory. Every Microsoft Graph section is collected; endpoints the
+token cannot read are marked `degraded` and the rest of the snapshot continues.
+Legacy AAD Graph and Azure Resource Manager are not used.
+
+```bash
+# default output: ./entra-graph.db
+azx collect
+
+# redeem the stored refresh token for a fresh Graph token and persist rotation
+azx collect --autotoken
+
+# batch relationship requests and use the ADO.NET user agent
+azx collect --autotoken --evade
+
+# custom database path (use --token to pick a stored token)
+azx collect --db ./contoso-graph.db --token alice
+```
+
+`-o` remains the command transcript; `--db` selects the database. The database
+is written atomically, so a failed run leaves the previous snapshot untouched.
+Use `--dry-run` to resolve the token and print the plan without network calls
+or writes.
+
 ## Query users and groups
 
 Use object IDs or UPNs where accepted.
@@ -159,12 +185,6 @@ azx myapps list
 azx myapps assign <user-id> --app <app-id> --role <role>
 ```
 
-## Send raw API requests
+## Credits
 
-Send GET requests to Microsoft Graph or Azure Resource Manager.
-
-```bash
-azx graph get /users
-azx graph get /me
-azx arm get '/subscriptions?api-version=2022-12-01'
-```
+https://github.com/dirkjanm/ROADtools
