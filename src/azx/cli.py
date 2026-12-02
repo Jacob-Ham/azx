@@ -279,18 +279,6 @@ def build_parser() -> argparse.ArgumentParser:
             "Token vault and focused operator CLI for authorized Entra ID "
             "and Azure engagements."
         ),
-        epilog=(
-            "Argument convention:\n"
-            "  The primary target is positional (USER, GROUP, CLIENT_ID, "
-            "NAME,\n"
-            "  ASSIGNMENT_ID, PRINCIPAL, PATH).\n"
-            "  Secondary identifiers are flags (--member, --role, "
-            "--tap-id, --method-id,\n"
-            "  --key-id, --app, --type).\n"
-            "  Object IDs are GUIDs. UPNs are accepted only where Graph "
-            "accepts them\n"
-            "  directly; display names are not resolved."
-        ),
     )
     parser.add_argument("--version", action="version", version=f"azx {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True, metavar="command")
@@ -633,11 +621,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="SQLite database path (default: ./entra-graph.db).",
     )
     collect.add_argument(
-        "--autotoken",
+        "--autorefresh",
         action="store_true",
         help=(
-            "Redeem the stored refresh token for a fresh Microsoft Graph "
-            "access token and persist token rotation."
+            "Refresh the Microsoft Graph access token automatically if it "
+            "expires during collection."
         ),
     )
     collect.add_argument(

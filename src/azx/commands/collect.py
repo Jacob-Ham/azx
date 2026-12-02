@@ -23,8 +23,8 @@ from ..context import Context
 from ..errors import ApiError, AzxError, TokenError, UsageError
 from ..jwt import decode_jwt
 from ..model import TokenRecord
-from ..storage import TOKEN_SUFFIX
 from ..tokenmeta import build_record
+from ..storage import TOKEN_SUFFIX
 from ..util import format_expiry, secure_path, utc_now_iso
 
 GRAPH_RESOURCE = "https://graph.microsoft.com"
@@ -46,7 +46,6 @@ COUNT_TABLES = (
     "TenantDetails",
 )
 EVADE_USER_AGENT = "Microsoft ADO.NET Data Services"
-LOGIN_BASE = "https://login.microsoftonline.com"
 
 
 def _audience_values(claims: dict[str, Any]) -> list[str]:
@@ -66,248 +65,7 @@ def _claim_expiry(claims: dict[str, Any]) -> float | None:
         return None
 
 
-class GraphTokenSource:
-    """Keeps a Microsoft Graph access token usable for the duration of a run.
-
-    A selected access token is used directly when its audience is Microsoft
-    Graph.  ``--autotoken`` opts into redeeming the record's refresh token for
-    ``graph.microsoft.com/.default``; rotated refresh tokens are written back
-    to the token store immediately.  If a refresh fails but the existing access
-    token is still valid, collection continues with that token.
-    """
-
-    def __init__(self, ctx: Context, record: TokenRecord, *, autotoken: bool) -> None:
-        self.ctx = ctx
-        self.record = record
-        self.autotoken = bool(autotoken)
-        claims = record.claims
-        self._token = record.access_token if _is_graph_audience(claims) else None
-        self._expires = _claim_expiry(claims)
-        self._lock = threading.RLock()
-        self._warned_fallback = False
-        self._last_refresh = 0.0
-
-    @property
-    def can_refresh(self) -> bool:
-        return bool(
-            self.autotoken
-            and self.record.has_refresh_token
-            and self.record.client_id
-            and self.record.tenant_id
-        )
-
-    @property
-    def has_usable_token(self) -> bool:
-        return bool(self._token) and (
-            self._expires is None or self._expires > time.time() + 5
-        )
-
-    def prepare(self) -> None:
-        """Honour ``--autotoken`` by redeeming the refresh token up front."""
-        if not self.autotoken:
-            if not self.has_usable_token:
-                raise CollectionAuthError(
-                    "The selected token is not a usable Microsoft Graph access "
-                    "token.  Run with --autotoken or select another token."
-                )
-            return
-        if not self.can_refresh:
-            if self.has_usable_token:
-                self.ctx.console.line(
-                    "warning: --autotoken has no refresh token/client/tenant to "
-                    "use; continuing with the current access token.",
-                    style="yellow",
-                )
-                return
-            raise CollectionAuthError(
-                "--autotoken requires a stored refresh token, client ID, and tenant ID."
-            )
-        try:
-            self.refresh(force=True)
-        except CollectionAuthError:
-            if self.has_usable_token:
-                self._warn_fallback()
-                return
-            raise
-
-    def _warn_fallback(self) -> None:
-        if self._warned_fallback:
-            return
-        self._warned_fallback = True
-        self.ctx.console.line(
-            "warning: token refresh failed; continuing with the current "
-            "Microsoft Graph access token.",
-            style="yellow",
-        )
-
-    def get_token(self) -> str:
-        with self._lock:
-            now = time.time()
-            if self._token and (self._expires is None or self._expires > now + 60):
-                return self._token
-            if self.can_refresh:
-                try:
-                    return self.refresh(force=True)
-                except CollectionAuthError:
-                    if self.has_usable_token:
-                        self._warn_fallback()
-                        return self._token
-                    raise
-            if self.has_usable_token:
-                return self._token
-            raise CollectionAuthError(
-                "The Microsoft Graph access token expired during collection. "
-                "Rerun with --autotoken and a valid refresh token."
-            )
-
-    def refresh(self, *, force: bool = False) -> str:
-        with self._lock:
-            if not self.can_refresh:
-                raise CollectionAuthError(
-                    "No usable refresh token, client ID, or tenant ID for --autotoken."
-                )
-            now = time.time()
-            if (
-                not force
-                and self._token
-                and (self._expires is None or self._expires > now + 60)
-            ):
-                return self._token
-            if (
-                force
-                and self._last_refresh
-                and now - self._last_refresh < 5
-                and self.has_usable_token
-            ):
-                # Several worker threads can see the same 401.  Reuse the
-                # token another thread just obtained instead of rotating the
-                # refresh token once per thread.
-                return self._token
-
-            tenant = self.record.tenant_id
-            client_id = self.record.client_id
-            refresh_token = self.record.refresh_token
-            if not tenant or not client_id or not refresh_token:
-                raise CollectionAuthError(
-                    "Cannot refresh the token: tenant ID, client ID, and "
-                    "refresh token are required."
-                )
-            version = _refresh_version(self.record.claims)
-            form = {
-                "grant_type": "refresh_token",
-                "client_id": client_id,
-                "refresh_token": refresh_token,
-            }
-            if version == "v1":
-                form["resource"] = GRAPH_RESOURCE
-                endpoint = "oauth2/token"
-            else:
-                form["scope"] = f"{GRAPH_RESOURCE}/.default"
-                endpoint = "oauth2/v2.0/token"
-            url = f"{LOGIN_BASE}/{quote(str(tenant), safe='')}/{endpoint}"
-            try:
-                response = self.ctx.http.request(
-                    "POST",
-                    url,
-                    data=form,
-                    idempotent=False,
-                    timeout=max(self.ctx.settings.timeout, 30.0),
-                )
-            except ApiError as exc:
-                raise CollectionAuthError(
-                    f"Microsoft Graph token refresh failed: {exc}"
-                ) from exc
-            try:
-                payload = response.json()
-            except ValueError as exc:
-                raise CollectionAuthError(
-                    "Microsoft Graph token refresh failed: invalid JSON response."
-                ) from exc
-            if not isinstance(payload, dict):
-                raise CollectionAuthError(
-                    "Microsoft Graph token refresh failed: unexpected response."
-                )
-            access_token = payload.get("access_token")
-            if not isinstance(access_token, str) or not access_token.strip():
-                detail = payload.get("error_description") or payload.get("error")
-                raise CollectionAuthError(
-                    "Microsoft Graph token refresh failed"
-                    + (f": {detail}" if detail else ".")
-                )
-            try:
-                claims = decode_jwt(access_token)
-            except TokenError as exc:
-                raise CollectionAuthError(
-                    f"Microsoft Graph token refresh returned an invalid token: {exc}"
-                ) from exc
-            if not _is_graph_audience(claims):
-                raise CollectionAuthError(
-                    "Microsoft Graph token refresh returned a token for a "
-                    f"different audience: {claims.get('aud')!r}"
-                )
-
-            base = dict(self.record.raw)
-            for field in ("expiresOn", "expiresIn", "tokenType"):
-                base.pop(field, None)
-            new_refresh = payload.get("refresh_token")
-            new_id_token = payload.get("id_token")
-            try:
-                updated = build_record(
-                    base=base,
-                    access_token=access_token,
-                    refresh_token=(
-                        new_refresh
-                        if isinstance(new_refresh, str) and new_refresh.strip()
-                        else None
-                    ),
-                    id_token=(
-                        new_id_token
-                        if isinstance(new_id_token, str) and new_id_token.strip()
-                        else None
-                    ),
-                    client=client_id,
-                    tenant=str(tenant),
-                    source="refresh",
-                    name=self.record.name,
-                    type_hint=self.record.type,
-                )
-            except AzxError as exc:
-                raise CollectionAuthError(
-                    f"Microsoft Graph token refresh returned an unusable token: {exc}"
-                ) from exc
-            seconds = _positive_seconds(payload.get("expires_in"))
-            if not updated.get("expiresOn") and seconds is not None:
-                expires_at = datetime.now(UTC) + timedelta(seconds=seconds)
-                updated["expiresOn"] = format_expiry(expires_at)
-                updated["expiresIn"] = seconds
-            token_type = payload.get("token_type")
-            if isinstance(token_type, str) and token_type:
-                updated["tokenType"] = token_type
-            try:
-                path = self.ctx.store.save(updated, self.record.name, force=True)
-            except AzxError as exc:
-                raise CollectionAuthError(
-                    "Microsoft Graph token refresh succeeded but the rotated "
-                    f"token could not be saved: {exc}"
-                ) from exc
-
-            self.record = TokenRecord(raw=updated, name=self.record.name, path=path)
-            self._token = access_token
-            self._expires = _claim_expiry(claims)
-            self._last_refresh = time.time()
-            self.ctx.console.line(
-                f"Refreshed Microsoft Graph token: {self.record.name}",
-                style="dim",
-            )
-            return access_token
-
-
-def _positive_seconds(value: Any) -> int | None:
-    try:
-        seconds = int(value)
-    except (TypeError, ValueError):
-        return None
-    return seconds if seconds > 0 else None
+REFRESH_SKEW_SECONDS = 60.0
 
 
 def _refresh_version(claims: dict[str, Any]) -> str:
@@ -320,50 +78,223 @@ def _refresh_version(claims: dict[str, Any]) -> str:
     return "v2"
 
 
-def _resolve_collect_token(ctx: Context, *, autotoken: bool) -> TokenRecord:
-    try:
-        record = ctx.resolve_token(allow_expired=autotoken)
-    except TokenError:
-        if not autotoken:
-            raise
-        # Refresh-token-only records cannot be validated like access tokens,
-        # but the reference collector accepts them.  Fall back to the active
-        # or explicitly selected record when it has a usable refresh token.
-        name = ctx.settings.token_name or ctx.store.active_name()
-        if not name:
-            raise
-        record = ctx.store.get(name)
-        if not (record.has_refresh_token and record.client_id):
-            raise
-        ctx.console.line(
-            f"Using the refresh token from '{name}' (no access token).",
-            style="dim",
+class GraphTokenSource:
+    """Serve the selected Graph token and optionally refresh it on expiry.
+
+    ``--autorefresh`` redeems the record's refresh token for a new Graph access
+    token when the current token is expired or within
+    :data:`REFRESH_SKEW_SECONDS` of expiring.  A notification is printed only
+    when a refresh actually happens; rotated refresh tokens are saved
+    immediately.
+    """
+
+    def __init__(
+        self,
+        ctx: Context,
+        record: TokenRecord,
+        *,
+        autorefresh: bool,
+    ) -> None:
+        self.ctx = ctx
+        self.record = record
+        self.autorefresh = bool(autorefresh)
+        self._token = record.access_token or ""
+        self._expires = _claim_expiry(record.claims)
+        self._lock = threading.Lock()
+
+    @property
+    def can_refresh(self) -> bool:
+        return bool(
+            self.record.has_refresh_token
+            and self.record.client_id
+            and self.record.tenant_id
         )
 
+    def _near_expiry(self) -> bool:
+        return (
+            self._expires is not None
+            and self._expires <= time.time() + REFRESH_SKEW_SECONDS
+        )
+
+    def prepare(self) -> None:
+        """Refresh before collection if ``--autorefresh`` is needed."""
+        if not self.autorefresh or not self._near_expiry():
+            return
+        if not self.can_refresh:
+            raise CollectionAuthError(
+                "The Microsoft Graph access token is expiring and "
+                "--autorefresh has no refresh token, client ID, or tenant ID."
+            )
+        with self._lock:
+            if self._near_expiry():
+                self._refresh_locked()
+
+    def get_token(self) -> str:
+        with self._lock:
+            if not self._near_expiry():
+                return self._token
+            if self.autorefresh and self.can_refresh:
+                return self._refresh_locked()
+            if self._expires is not None and self._expires > time.time():
+                return self._token
+            if self.autorefresh:
+                raise CollectionAuthError(
+                    "The Microsoft Graph access token expired and "
+                    "--autorefresh cannot refresh it; a refresh token, client "
+                    "ID, and tenant ID are required."
+                )
+            raise CollectionAuthError(
+                "The Microsoft Graph access token expired during collection. "
+                "Run `azx token refresh` and try again, or use --autorefresh."
+            )
+
+    def _refresh_locked(self) -> str:
+        if not self.can_refresh:
+            raise CollectionAuthError(
+                "Cannot refresh the Microsoft Graph token: a refresh token, "
+                "client ID, and tenant ID are required."
+            )
+        tenant = self.record.tenant_id
+        client_id = self.record.client_id
+        refresh_token = self.record.refresh_token
+        if not tenant or not client_id or not refresh_token:
+            raise CollectionAuthError(
+                "Cannot refresh the Microsoft Graph token: a refresh token, "
+                "client ID, and tenant ID are required."
+            )
+        expired = self._expires is not None and self._expires <= time.time()
+        version = _refresh_version(self.record.claims)
+        form = {
+            "grant_type": "refresh_token",
+            "client_id": client_id,
+            "refresh_token": refresh_token,
+        }
+        if version == "v1":
+            form["resource"] = GRAPH_RESOURCE
+            endpoint = "oauth2/token"
+        else:
+            form["scope"] = f"{GRAPH_RESOURCE}/.default"
+            endpoint = "oauth2/v2.0/token"
+        url = f"https://login.microsoftonline.com/{quote(str(tenant), safe='')}/{endpoint}"
+        try:
+            response = self.ctx.http.request(
+                "POST",
+                url,
+                data=form,
+                idempotent=False,
+                timeout=max(self.ctx.settings.timeout, 30.0),
+            )
+        except ApiError as exc:
+            raise CollectionAuthError(
+                f"Microsoft Graph token refresh failed: {exc}"
+            ) from exc
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise CollectionAuthError(
+                "Microsoft Graph token refresh failed: invalid JSON response."
+            ) from exc
+        if not isinstance(payload, dict):
+            raise CollectionAuthError(
+                "Microsoft Graph token refresh failed: unexpected response."
+            )
+        access_token = payload.get("access_token")
+        if not isinstance(access_token, str) or not access_token.strip():
+            detail = payload.get("error_description") or payload.get("error")
+            raise CollectionAuthError(
+                "Microsoft Graph token refresh failed"
+                + (f": {detail}" if detail else ".")
+            )
+        try:
+            claims = decode_jwt(access_token)
+        except TokenError as exc:
+            raise CollectionAuthError(
+                f"Microsoft Graph token refresh returned an invalid token: {exc}"
+            ) from exc
+        if not _is_graph_audience(claims):
+            raise CollectionAuthError(
+                "Microsoft Graph token refresh returned a token for a "
+                f"different audience: {claims.get('aud')!r}"
+            )
+
+        base = dict(self.record.raw)
+        for field in ("expiresOn", "expiresIn", "tokenType"):
+            base.pop(field, None)
+        new_refresh = payload.get("refresh_token")
+        new_id_token = payload.get("id_token")
+        try:
+            updated = build_record(
+                base=base,
+                access_token=access_token,
+                refresh_token=(
+                    new_refresh
+                    if isinstance(new_refresh, str) and new_refresh.strip()
+                    else None
+                ),
+                id_token=(
+                    new_id_token
+                    if isinstance(new_id_token, str) and new_id_token.strip()
+                    else None
+                ),
+                client=client_id,
+                tenant=str(tenant),
+                source="refresh",
+                name=self.record.name,
+                type_hint=self.record.type,
+            )
+        except AzxError as exc:
+            raise CollectionAuthError(
+                f"Microsoft Graph token refresh returned an unusable token: {exc}"
+            ) from exc
+        try:
+            seconds = int(payload.get("expires_in"))
+        except (TypeError, ValueError):
+            seconds = None
+        if not updated.get("expiresOn") and seconds and seconds > 0:
+            expires_at = datetime.now(UTC) + timedelta(seconds=seconds)
+            updated["expiresOn"] = format_expiry(expires_at)
+            updated["expiresIn"] = seconds
+        token_type = payload.get("token_type")
+        if isinstance(token_type, str) and token_type:
+            updated["tokenType"] = token_type
+        try:
+            path = self.ctx.store.save(updated, self.record.name, force=True)
+        except AzxError as exc:
+            raise CollectionAuthError(
+                "Microsoft Graph token refresh succeeded but the rotated token "
+                f"could not be saved: {exc}"
+            ) from exc
+
+        self.record = TokenRecord(raw=updated, name=self.record.name, path=path)
+        self._token = access_token
+        self._expires = _claim_expiry(claims)
+        reason = "expired" if expired else "was close to expiry"
+        self.ctx.console.line(
+            f"Microsoft Graph token {reason}; refreshed automatically for "
+            f"'{self.record.name}'.",
+            style="yellow",
+        )
+        return access_token
+
+
+def _resolve_graph_token(ctx: Context, *, autorefresh: bool) -> TokenRecord:
+    record = ctx.resolve_token(allow_expired=autorefresh)
     if record.cloud not in (None, "public", "unknown"):
         raise UsageError(
             "Only public-cloud graph.microsoft.com collection is supported; "
             f"token '{record.name}' is for the {record.cloud} cloud."
         )
-    if not _is_graph_audience(record.claims) and not autotoken:
+    if not _is_graph_audience(record.claims):
         raise TokenError(
             f"Token '{record.name}' is not a Microsoft Graph access token. "
-            "Run with --autotoken to redeem its refresh token for Graph."
+            "Select or import a Graph token, or refresh it with "
+            "`azx token refresh`."
         )
-    if not record.has_access_token and not (
-        autotoken and record.has_refresh_token and record.client_id and record.tenant_id
-    ):
+    if not record.access_token:
         raise TokenError(
-            f"Token '{record.name}' has no usable access token. Import one or "
-            "use --autotoken with a refresh token, client ID, and tenant."
+            f"Token '{record.name}' has no usable access token. Import a Graph "
+            "access token or refresh the stored token."
         )
-    if autotoken and not (
-        record.has_refresh_token and record.client_id and record.tenant_id
-    ):
-        if not (record.has_access_token and _is_graph_audience(record.claims)):
-            raise TokenError(
-                "--autotoken requires a refresh token, client ID, and tenant ID."
-            )
     return record
 
 
@@ -466,10 +397,10 @@ class CollectionDatabase:
 
 
 def handle_collect(ctx: Context, args: Any) -> None:
-    autotoken = bool(getattr(args, "autotoken", False))
+    autorefresh = bool(getattr(args, "autorefresh", False))
     evade = bool(getattr(args, "evade", False))
     out_path = _database_path(ctx, args)
-    token = _resolve_collect_token(ctx, autotoken=autotoken)
+    token = _resolve_graph_token(ctx, autorefresh=autorefresh)
     ctx.console.token_line(token.name)
 
     if ctx.dry_run:
@@ -480,6 +411,10 @@ def handle_collect(ctx: Context, args: Any) -> None:
         ctx.console.kv("Action", "Collect Microsoft Graph")
         ctx.console.kv("Database", out_path)
         ctx.console.kv("Token", token.principal_display)
+        ctx.console.kv(
+            "Auto-refresh",
+            "enabled" if autorefresh else "disabled",
+        )
         ctx.console.kv(
             "Sections",
             "all Microsoft Graph sections"
@@ -494,7 +429,13 @@ def handle_collect(ctx: Context, args: Any) -> None:
         )
         return
 
-    source = GraphTokenSource(ctx, token, autotoken=autotoken)
+    source = GraphTokenSource(ctx, token, autorefresh=autorefresh)
+    if autorefresh and not source.can_refresh:
+        ctx.console.line(
+            "warning: --autorefresh has no refresh token, client ID, or tenant "
+            "ID to use; collection will stop if the token expires.",
+            style="yellow",
+        )
     source.prepare()
     user_agent = (
         (getattr(args, "user_agent", None) or EVADE_USER_AGENT) if evade else None
@@ -511,7 +452,11 @@ def handle_collect(ctx: Context, args: Any) -> None:
     )
 
     def warn(message: str) -> None:
-        ctx.console.line(f"warning: {message}", style="yellow")
+        # Graph regularly returns newer scalar properties than the fixed
+        # ROADrecon 2.x schema.  Keep the run quiet by default and list the
+        # dropped fields only with --debug.
+        if ctx.settings.debug_http:
+            ctx.console.line(f"warning: {message}", style="yellow")
 
     with CollectionDatabase(out_path, warn=warn) as store:
         store.set_meta("started_at", utc_now_iso())
@@ -520,6 +465,7 @@ def handle_collect(ctx: Context, args: Any) -> None:
         store.set_meta("backend", "graph")
         store.set_meta("token_name", token.name)
         store.set_meta("evade", "1" if evade else "0")
+        store.set_meta("autorefresh", "1" if autorefresh else "0")
         store.set_meta("azx_version", __version__)
         runner = collect_all(
             client,
@@ -540,33 +486,15 @@ def handle_collect(ctx: Context, args: Any) -> None:
             )
         store.set_meta("finished_at", utc_now_iso())
 
-    _print_summary(ctx, out_path, runner, client, counts)
+    _print_result(ctx, out_path, client, counts)
 
 
-def _print_summary(
+def _print_result(
     ctx: Context,
     out_path: Path,
-    runner,
     client: CollectorClient,
     counts: dict[str, int],
 ) -> None:
-    ctx.console.blank()
-    ctx.console.heading("Collection summary")
-    rows = [
-        [
-            section.name,
-            section.status,
-            section.count,
-            f"{section.seconds:.1f}s",
-            section.note,
-        ]
-        for section in runner.sections
-    ]
-    ctx.console.table(
-        ["SECTION", "STATUS", "ROWS", "TIME", "NOTE"],
-        rows,
-        fold_columns={4},
-    )
     ctx.console.blank()
     ctx.console.kv("Database", out_path)
     ctx.console.kv(
@@ -577,5 +505,3 @@ def _print_summary(
     if client.batch:
         requests += f", {client.subrequests_made} batched subrequest(s)"
     ctx.console.kv("Graph requests", requests)
-    if client.throttled:
-        ctx.console.kv("Throttled", f"{client.throttled} response(s)")

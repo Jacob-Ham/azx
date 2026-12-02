@@ -98,11 +98,11 @@ Legacy AAD Graph and Azure Resource Manager are not used.
 # default output: ./entra-graph.db
 azx collect
 
-# redeem the stored refresh token for a fresh Graph token and persist rotation
-azx collect --autotoken
+# refresh the Graph token automatically if it expires during the run
+azx collect --autorefresh
 
 # batch relationship requests and use the ADO.NET user agent
-azx collect --autotoken --evade
+azx collect --evade
 
 # custom database path (use --token to pick a stored token)
 azx collect --db ./contoso-graph.db --token alice
@@ -111,7 +111,10 @@ azx collect --db ./contoso-graph.db --token alice
 `-o` remains the command transcript; `--db` selects the database. The database
 is written atomically, so a failed run leaves the previous snapshot untouched.
 Use `--dry-run` to resolve the token and print the plan without network calls
-or writes.
+or writes. Collection uses the selected token's Graph access token;
+`--autorefresh` redeems the stored refresh token when it expires (and prints a
+notification), otherwise refresh an expired token first with
+`azx token refresh [NAME]`.
 
 ## Query users and groups
 

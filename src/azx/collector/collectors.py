@@ -667,7 +667,6 @@ def collect_applications(runner: Runner) -> list[dict]:
                     "informationalUrls": a.get("informationalUrls"),
                     "verifiedPublisher": a.get("verifiedPublisher"),
                     "certification": a.get("certification"),
-                    "implicitGrantSettings": web.get("implicitGrantSettings"),
                     "requestedAccessTokenVersion": api.get(
                         "requestedAccessTokenVersion"
                     ),

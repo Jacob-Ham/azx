@@ -54,12 +54,7 @@ class BatchPagedResult:
 class TokenSource(Protocol):
     """Minimal interface the collector needs from the token manager."""
 
-    @property
-    def can_refresh(self) -> bool: ...
-
     def get_token(self) -> str: ...
-
-    def refresh(self, *, force: bool = False) -> str: ...
 
 
 def _validate_graph_url(url: str) -> str:
@@ -151,36 +146,30 @@ class CollectorClient:
         timeout: float | None = None,
     ) -> httpx.Response:
         _validate_graph_url(url)
-        refreshed = False
-        while True:
-            token = self.tokens.get_token()
-            try:
-                response = self.http.request(
-                    method,
-                    url,
-                    token=token,
-                    headers=self._headers(),
-                    json_body=json_body,
-                    idempotent=idempotent,
-                    timeout=timeout if timeout is not None else self.timeout,
-                )
-            except ApiError as exc:
-                if exc.status_code == 429:
-                    with self._count_lock:
-                        self.throttled += 1
-                    self.log(f"[graph] throttled: HTTP 429 ({url})")
-                if exc.status_code == 401 and not refreshed and self.tokens.can_refresh:
-                    refreshed = True
-                    self.tokens.refresh(force=True)
-                    continue
-                raise Degraded(exc.status_code, url, exc.body or exc.message) from exc
-            except CollectionAuthError:
-                raise
-            except AzxError as exc:
-                raise Degraded(0, url, str(exc)) from exc
-            with self._count_lock:
-                self.requests_made += 1
-            return response
+        token = self.tokens.get_token()
+        try:
+            response = self.http.request(
+                method,
+                url,
+                token=token,
+                headers=self._headers(),
+                json_body=json_body,
+                idempotent=idempotent,
+                timeout=timeout if timeout is not None else self.timeout,
+            )
+        except ApiError as exc:
+            if exc.status_code == 429:
+                with self._count_lock:
+                    self.throttled += 1
+                self.log(f"[graph] throttled: HTTP 429 ({url})")
+            raise Degraded(exc.status_code, url, exc.body or exc.message) from exc
+        except CollectionAuthError:
+            raise
+        except AzxError as exc:
+            raise Degraded(0, url, str(exc)) from exc
+        with self._count_lock:
+            self.requests_made += 1
+        return response
 
     @staticmethod
     def _json(response: httpx.Response) -> dict[str, Any]:

@@ -199,4 +199,5 @@ class Store:
             except sqlite3.Error:
                 pass
         self._link_seen.clear()
+        self._warned_columns.clear()
         self.conn.commit()
